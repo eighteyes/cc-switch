@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# cc-switch
+# Manage Claude Code OAuth tokens across multiple accounts via OS keyring.
+# Responsibilities:
+#   - Detect keyring backend (macOS security / Linux secret-tool)
+#   - Add, get, list, remove stored tokens
+#   - Drive `claude setup-token` for token generation
+#   - Print token values for the shell-function wrapper to export
+
+set -euo pipefail
+
+SERVICE="cc-switch"
+PROG="${0##*/}"
+
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/cc-switch"
+INDEX_FILE="$DATA_DIR/accounts"
+mkdir -p "$DATA_DIR"
+[[ -f "$INDEX_FILE" ]] || : > "$INDEX_FILE"
+
+# Index format: one line per account, TAB-separated: "<name>\t<email>"
+# Legacy entries (name-only) are still readable; email shows as blank.
+
+index_upsert() {
+  # Replace row for <name>, or append if missing.
+  local name="$1" email="$2" tmp
+  tmp="$(mktemp)"
+  awk -v n="$name" -F'\t' '$1 != n' "$INDEX_FILE" > "$tmp" || true
+  printf '%s\t%s\n' "$name" "$email" >> "$tmp"
+  mv "$tmp" "$INDEX_FILE"
+}
+index_remove() {
+  local name="$1" tmp
+  tmp="$(mktemp)"
+  awk -v n="$name" -F'\t' '$1 != n' "$INDEX_FILE" > "$tmp" || true
+  mv "$tmp" "$INDEX_FILE"
+}
+index_name_for_email() {
+  # Print the first account name whose email matches $1 (case-insensitive). Empty if none.
+  local email="$1"
+  awk -v e="$email" -F'\t' 'BEGIN{IGNORECASE=1} $2 == e {print $1; exit}' "$INDEX_FILE"
+}
+index_names() {
+  awk -F'\t' '{print $1}' "$INDEX_FILE" | sort -u
+}
+
+die() { printf 'cc-switch: %s\n' "$*" >&2; exit 1; }
+info() { printf '%s\n' "$*" >&2; }
+
+detect_backend() {
+  case "$(uname -s)" in
+    Darwin) echo "security" ;;
+    Linux)
+      if command -v secret-tool >/dev/null 2>&1; then
+        echo "secret-tool"
+      else
+        die "secret-tool not found. Install libsecret-tools (Debian/Ubuntu) or libsecret (Fedora/Arch)."
+      fi ;;
+    *) die "Unsupported OS: $(uname -s)" ;;
+  esac
+}
+
+BACKEND="$(detect_backend)"
+
+kr_set() {
+  local name="$1" value="$2"
+  case "$BACKEND" in
+    security)
+      security add-generic-password -U -a "$name" -s "$SERVICE" -w "$value" >/dev/null ;;
+    secret-tool)
+      printf '%s' "$value" | secret-tool store --label="$SERVICE:$name" service "$SERVICE" account "$name" ;;
+  esac
+}
+
+kr_get() {
+  local name="$1"
+  case "$BACKEND" in
+    security)
+      security find-generic-password -a "$name" -s "$SERVICE" -w 2>/dev/null ;;
+    secret-tool)
+      secret-tool lookup service "$SERVICE" account "$name" ;;
+  esac
+}
+
+kr_remove() {
+  local name="$1"
+  case "$BACKEND" in
+    security)
+      security delete-generic-password -a "$name" -s "$SERVICE" >/dev/null 2>&1 ;;
+    secret-tool)
+      secret-tool clear service "$SERVICE" account "$name" ;;
+  esac
+}
+
+kr_list() {
+  # Pretty two-column output: name + email (or "(no email)" for legacy rows).
+  awk -F'\t' '{
+    name=$1; email=($2=="" ? "(no email)" : $2);
+    printf "%-20s  %s\n", name, email
+  }' "$INDEX_FILE" | sort
+}
+
+# Probe a token by running `claude auth status --json` with that token exported.
+# Prints the email if claude returns one (login sessions), empty string otherwise
+# (oauth_token auth method does not include an email). Returns non-zero only if
+# the token is not logged-in at all.
+validate_token_email() {
+  local token="$1" json email logged_in
+  json="$(CLAUDE_CODE_OAUTH_TOKEN="$token" claude auth status --json 2>/dev/null)" || return 1
+  [[ -n "$json" ]] || return 1
+
+  if command -v jq >/dev/null 2>&1; then
+    logged_in="$(printf '%s' "$json" | jq -r '.loggedIn // false')"
+    email="$(printf '%s' "$json" | jq -r '.email // empty')"
+  else
+    logged_in="$(printf '%s' "$json" | sed -n 's/.*"loggedIn"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p')"
+    email="$(printf '%s' "$json" | sed -n 's/.*"email"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  fi
+
+  [[ "$logged_in" == "true" ]] || return 1
+  printf '%s\n' "$email"
+}
+
+require_name() {
+  [[ -n "${1:-}" ]] || die "missing account name. Usage: $PROG $CMD <name>"
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid name (allowed: A-Za-z0-9._-)"
+}
+
+cmd_add() {
+  require_name "${1:-}"
+  local name="$1"
+
+  command -v claude >/dev/null 2>&1 || die "'claude' CLI not found in PATH."
+
+  info ""
+  info "── Running 'claude setup-token' for account: $name"
+  info "   Complete the OAuth flow, then copy the token it prints."
+  info ""
+  claude setup-token || die "'claude setup-token' failed."
+
+  info ""
+  printf 'Paste token for "%s" (input hidden): ' "$name" >&2
+  local token=""
+  # -s silent; works in bash/zsh
+  read -rs token
+  printf '\n' >&2
+  [[ -n "$token" ]] || die "empty token, nothing stored."
+
+  store_validated "$name" "$token"
+}
+
+cmd_set() {
+  # Non-interactive: read token from stdin. Useful for scripting.
+  require_name "${1:-}"
+  local name="$1"
+  local token
+  IFS= read -r token || true
+  [[ -n "$token" ]] || die "empty token on stdin."
+  store_validated "$name" "$token"
+}
+
+# Shared path used by both `add` and `set`:
+#   1. Validate token via `claude auth status --json`, capture email.
+#   2. Refuse if the email is already bound to another account name.
+#   3. Store token in keyring, upsert index row (replaces existing row for same name).
+store_validated() {
+  local name="$1" token="$2"
+
+  info "Validating token with 'claude auth status'..."
+  local email
+  if ! email="$(validate_token_email "$token")"; then
+    die "token validation failed — 'claude auth status' did not return a logged-in user."
+  fi
+
+  if [[ -n "$email" ]]; then
+    info "  → authenticated as: $email"
+    local existing
+    existing="$(index_name_for_email "$email")"
+    if [[ -n "$existing" && "$existing" != "$name" ]]; then
+      die "email '$email' is already stored under account '$existing'. Remove it first: $PROG remove $existing"
+    fi
+  else
+    info "  → token valid (oauth_token; no email reported)"
+  fi
+
+  kr_set "$name" "$token"
+  index_upsert "$name" "$email"
+  info "Stored token for '$name'${email:+ ($email)} in $BACKEND."
+}
+
+cmd_get() {
+  require_name "${1:-}"
+  kr_get "$1" || die "no token stored for '$1'."
+}
+
+cmd_remove() {
+  require_name "${1:-}"
+  kr_remove "$1"
+  index_remove "$1"
+  info "Removed '$1' (if it existed)."
+}
+
+cmd_list() {
+  kr_list
+}
+
+cmd_backend() {
+  echo "$BACKEND"
+}
+
+cmd_shell_init() {
+  # Emit the shell function to stdout. Intended usage:
+  #   eval "$(cc-switch shell-init)"
+  cat <<'SHELL_FN'
+cc-switch() {
+  local bin
+  bin="$(command which cc-switch 2>/dev/null | grep -v 'function' | head -n1)"
+  if [[ -z "$bin" ]]; then
+    echo "cc-switch: binary not found in PATH" >&2
+    return 1
+  fi
+
+  local sub="${1:-help}"
+  case "$sub" in
+    use|unset|clear|current|add|set|get|list|ls|remove|rm|delete|backend|shell-init|help|-h|--help)
+      ;;
+    *)
+      set -- use "$sub" "${@:2}"
+      ;;
+  esac
+
+  case "$1" in
+    use)
+      local name="${2:-}"
+      if [[ -z "$name" ]]; then
+        echo "Usage: cc-switch use <name>   (or: cc-switch <name>)" >&2
+        return 1
+      fi
+      local token
+      token="$("$bin" get "$name")" || return 1
+      export CLAUDE_CODE_OAUTH_TOKEN="$token"
+      export CC_SWITCH_ACCOUNT="$name"
+      echo "Switched to $name"
+      ;;
+    unset|clear)
+      unset CLAUDE_CODE_OAUTH_TOKEN CC_SWITCH_ACCOUNT
+      echo "Cleared CLAUDE_CODE_OAUTH_TOKEN"
+      ;;
+    current)
+      echo "${CC_SWITCH_ACCOUNT:-<none>}"
+      ;;
+    *)
+      "$bin" "$@"
+      ;;
+  esac
+}
+SHELL_FN
+}
+
+cmd_help() {
+  cat <<EOF
+$PROG — Claude Code OAuth token switcher
+
+USAGE
+  $PROG <command> [args]
+
+COMMANDS
+  add <name>        Run 'claude setup-token', validate via 'claude auth status',
+                    then store the resulting token. Rejects tokens whose email
+                    is already bound to another account.
+  set <name>        Read token from stdin, validate, store. (non-interactive)
+  get <name>        Print stored token to stdout.
+  list              List stored accounts with their emails.
+  remove <name>     Delete stored token for <name>.
+  backend           Print the keyring backend in use.
+  shell-init        Print the shell function. Add to rc file with:
+                      eval "\$(cc-switch shell-init)"
+  help              Show this message.
+
+SHELL INTEGRATION
+  The 'use' / 'unset' / 'current' commands live in the shell function.
+  Add this line to your ~/.zshrc or ~/.bashrc:
+    eval "\$(cc-switch shell-init)"
+  Then:
+    cc-switch use work       # exports CLAUDE_CODE_OAUTH_TOKEN
+    cc-switch current        # shows active account
+    cc-switch unset          # clears the env var
+EOF
+}
+
+CMD="${1:-help}"
+shift || true
+case "$CMD" in
+  add)     cmd_add "$@" ;;
+  set)     cmd_set "$@" ;;
+  get)     cmd_get "$@" ;;
+  list|ls) cmd_list ;;
+  remove|rm|delete) cmd_remove "$@" ;;
+  backend) cmd_backend ;;
+  shell-init) cmd_shell_init ;;
+  help|-h|--help) cmd_help ;;
+  *) die "unknown command: $CMD (try '$PROG help')" ;;
+esac

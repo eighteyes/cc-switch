@@ -1,0 +1,9 @@
+version: 1
+id: 8733f19f-c6f8-4182-9ebf-a38522ea9958
+project: cc-switch
+cwd: /Users/god/projects/ai-jank/cc-switch
+status: active
+started_at: 2026-04-22T22:00:31Z
+last_activity: "2026-04-22T22:42:24Z"
+turn_count: 4
+label: 'No, Your Dependency-Auditing Highness — zero references to `'

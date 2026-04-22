@@ -1,0 +1,22 @@
+version: 1
+session_id: 8733f19f-c6f8-4182-9ebf-a38522ea9958
+turn: 1
+turn_id: 8733f19f-c6f8-4182-9ebf-a38522ea9958-1
+timestamp: 2026-04-22T22:06:31Z
+cwd: /Users/god/projects/ai-jank/cc-switch
+project: cc-switch
+
+# mechanical facts
+working_turn: true
+files_changed: 0
+diff_lines_added: 0
+diff_lines_removed: 0
+git_commit: ""
+
+# rearmatter
+rearmatter_present: false
+review_doc: ""
+
+# whiskey refinement fields (written by warm distillation — do not touch)
+refined: false
+provenance: null
